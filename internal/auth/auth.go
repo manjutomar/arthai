@@ -1,9 +1,22 @@
 package auth
 
 import (
+	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha1"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base32"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,11 +26,11 @@ import (
 
 // Credentials is the owner's login, as stored on disk.
 type Credentials struct {
-	Version    string    `json:"version"`
-	Username   string    `json:"username"`
-	Password   string    `json:"password"`
-	TOTPSecret string    `json:"totpsecret"` // base32, no padding
-	Created    time.Time `json:"created"`
+	Version      string    `json:"version"`
+	Username     string    `json:"username"`
+	PasswordHash string    `json:"passwordHash"`
+	TOTPSecret   string    `json:"totpsecret"` // base32, no padding
+	Created      time.Time `json:"created"`
 }
 
 const (
@@ -44,7 +57,7 @@ func CheckPassword(encoded, pw string) bool {
 	}
 	var m, t uint32
 	var p uint8
-	_, err := fmt.Sscanf(parts[2], "m=%d,t=%d,p=%d", &m, &t, &p); err != nil || m == 0 || t == 0 || p == 0 {
+	if _, err := fmt.Sscanf(parts[2], "m=%d,t=%d,p=%d", &m, &t, &p); err != nil || m == 0 || t == 0 || p == 0 {
 		return false
 	}
 	salt, err1 := base64.RawStdEncoding.DecodeString(parts[3])
@@ -73,7 +86,7 @@ func TOTPCOde(secret string, step int64) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	
+
 	// Convert step to byte array
 	var msg [8]byte
 	binary.BigEndian.PutUint64(msg[:], uint64(step))
@@ -87,7 +100,7 @@ func TOTPCOde(secret string, step int64) (string, error) {
 
 func OTPAuthURI(issuer, user, secret string) string {
 	return fmt.Sprintf("otpauth://totp/%s:%s?secret=%s&issuer=%s&algorithm=SHA1&digits=6&period=30",
-	    pathEscape(issuer), pathEscape(user), secret, pathEscape(issuer))
+		pathEscape(issuer), pathEscape(user), secret, pathEscape(issuer))
 }
 
 func pathEscape(s string) string {
@@ -124,11 +137,11 @@ func SaveCredentials(path string, c *Credentials) error {
 }
 
 func writeFile0600(path string, data []byte) error {
-	if err := os.MKdirAll(filepath.Dir(path), 0o700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("failed to create directory for %s: %w", path, err)
 	}
 	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_Create|os.O_TRUNC|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("failed to open %s for writing: %w", tmp, err)
 	}
@@ -148,25 +161,32 @@ func writeFile0600(path string, data []byte) error {
 
 // ----- Manager: login, sessions, lockout -----
 
+const (
+	SessionTTL  = 7 * 24 * time.Hour
+	IdleTimeout = 24 * time.Hour
+	lockFor     = 15 * time.Minute
+	maxFails    = 5
+)
+
 var ErrLocked = errors.New("too many failed login attempts; try again later")
 var ErrBusy = errors.New("another login attempt is in progress; try again later")
 
 const (
 	MaxHashing = 10
-	maxQueued = 500
-	maxWait = 25 * time.Second
-	maxPerIP = 5
+	maxQueued  = 500
+	maxWait    = 25 * time.Second
+	maxPerIP   = 5
 )
 
 var ErrInvalid = errors.New("invalid username or password or code")
 
 type session struct {
-	User string `json:"user"`
-	Created time.Time `json:"created"`
-	Expires time.Time `json:"expires"`
+	User     string    `json:"user"`
+	Created  time.Time `json:"created"`
+	Expires  time.Time `json:"expires"`
 	LastSeen time.Time `json:"lastseen"`
-	IP string `json:"ip"`
-	Agent string `json:"agent"`
+	IP       string    `json:"ip"`
+	Agent    string    `json:"agent"`
 }
 
 type fails struct {
@@ -177,35 +197,35 @@ type fails struct {
 
 // Manager checks logins and holds sessions
 type Manager struct {
-	creds *Credentials
+	creds    *Credentials
 	sessPath string
-	now func() time.Time
+	now      func() time.Time
 
-	mu sync.Mutex
+	mu       sync.Mutex
 	sessions map[string]*session // sha256(token) hex -> session
-	fails map[string]*fails // ip -> fails
+	fails    map[string]*fails   // ip -> fails
 	lastStep int64
-	saved time.Time
+	saved    time.Time
 	inflight map[string]int // login attempts in progress, keyed by IP
-	queued int  // attempts waiting for hashing to finish
+	queued   int            // attempts waiting for hashing to finish
 
 	slots chan struct{} // semaphore for hashing slots
 	check func(encoded, pw string) bool
 }
 
-func NewManager(creds *Credentials, sessPath string) *Manager, error {
+func NewManager(creds *Credentials, sessPath string) (*Manager, error) {
 	m := &Manager{
-		creds: creds,
+		creds:    creds,
 		sessPath: sessPath,
-		now: time.Now,
+		now:      time.Now,
 		sessions: make(map[string]*session),
-		fails: make(map[string]*fails),
+		fails:    make(map[string]*fails),
 		inflight: make(map[string]int),
-		slots: make(chan struct{}, MaxHashing),
-		check: CheckPassword,
+		slots:    make(chan struct{}, MaxHashing),
+		check:    CheckPassword,
 	}
 	b, err := os.ReadFile(sessPath)
-	switch{
+	switch {
 	case err == nil:
 		if err := json.Unmarshal(b, &m.sessions); err != nil {
 			m.sessions = make(map[string]*session) // corrupt file, start fresh
@@ -259,9 +279,9 @@ func (m *Manager) LoginContext(ctx context.Context, user, pw, code, ip, agent st
 		return "", ErrBusy
 	}
 
-	pwOK := m.check(m.creds.Password, pw)
+	pwOK := m.check(m.creds.PasswordHash, pw)
 	<-m.slots // release slot
-	userOK :- subtle.ConstantTimeCompare([]byte(user), []byte(m.creds.Username)) == 1
+	userOK := subtle.ConstantTimeCompare([]byte(user), []byte(m.creds.Username)) == 1
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -272,8 +292,8 @@ func (m *Manager) LoginContext(ctx context.Context, user, pw, code, ip, agent st
 			f = &fails{first: now}
 			m.fails[ip] = f
 		}
-		f.n++
-		if f.n >= maxFails {
+		f.count++
+		if f.count >= maxFails {
 			f.until = now.Add(lockFor)
 			return "", ErrLocked
 		}
@@ -286,20 +306,20 @@ func (m *Manager) LoginContext(ctx context.Context, user, pw, code, ip, agent st
 	if _, err := rand.Read(raw); err != nil {
 		return "", fmt.Errorf("failed to generate session token: %w", err)
 	}
-	token := base64.RawURLEncoding.EncodeToString(raw)
+	tok := base64.RawURLEncoding.EncodeToString(raw)
 	if len(agent) > 200 {
 		agent = agent[:200]
 	}
-	m .sessions[hashToken(tok)] == &session{
-		User: m.creds.Username,
-		Created: now,
-		Expires: now.Add(SessionTTL),
+	m.sessions[hashToken(tok)] = &session{
+		User:     m.creds.Username,
+		Created:  now,
+		Expires:  now.Add(SessionTTL),
 		LastSeen: now,
-		IP: ip,
-		Agent: agent,
+		IP:       ip,
+		Agent:    agent,
 	}
 	m.pruneLocked()
-	return tok, m.saveLocked()
+	return tok, m.saveLocked(now)
 }
 
 func (m *Manager) checkCodeLocked(code string, now time.Time) (int64, bool) {
@@ -311,7 +331,7 @@ func (m *Manager) checkCodeLocked(code string, now time.Time) (int64, bool) {
 		return 0, false
 	}
 	curr := now.Unix() / 30
-	dfor _, s := range []int64{curr, curr - 1, curr + 1} {
+	for _, s := range []int64{curr, curr - 1, curr + 1} {
 		want, err := TOTPCOde(m.creds.TOTPSecret, s)
 		if err == nil && subtle.ConstantTimeCompare([]byte(want), []byte(code)) == 1 && s > m.lastStep {
 			return s, true
@@ -368,7 +388,7 @@ func (m *Manager) pruneLocked() {
 
 func (m *Manager) saveLocked(now time.Time) error {
 	m.saved = now
-	b, err := json.marshal(m.sessions)
+	b, err := json.Marshal(m.sessions)
 	if err != nil {
 		return fmt.Errorf("failed to marshal sessions: %w", err)
 	}
